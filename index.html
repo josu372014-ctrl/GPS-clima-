@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rumbo GPS - Rutas</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#07181d;--soft:#455d64;--acc:#005fcc}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0b1c21;--ink:#f2fbf8;--soft:#b5cdd0;--acc:#6db3ff}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
+form{display:flex;gap:8px;padding:10px}
+input{flex:1;min-width:0;font:inherit;padding:12px;border:2px solid var(--soft);border-radius:10px;background:var(--bg);color:var(--ink)}
+button{font:inherit;font-weight:700;padding:12px 16px;border:0;border-radius:10px;background:var(--ink);color:var(--bg);cursor:pointer}
+button:disabled{opacity:.4}
+#map{flex:1;min-height:220px}
+#panel{padding:10px;max-height:45%;overflow:auto}
+#next{font-size:22px;font-weight:700}p{margin:4px 0}.soft{color:var(--soft);font-size:14px}
+#results button{display:block;width:100%;text-align:left;margin:4px 0;font-weight:400}
+#nav{width:100%;margin:6px 0}
+</style>
+</head>
+<body>
+<form id="search">
+<input id="q" placeholder="¿A dónde vas?" aria-label="Destino" required>
+<button>Buscar</button>
+</form>
+<div id="map"></div>
+<div id="panel">
+<div id="results"></div>
+<p id="next" role="status">Busca un destino o toca el mapa</p>
+<p id="summary"></p>
+<button id="nav" disabled>Iniciar navegación</button>
+<p id="gps" class="soft">Buscando GPS…</p>
+<p id="weather" class="soft">Cargando clima…</p>
+<details><summary>Indicaciones</summary><ol id="steps"></ol></details>
+<p class="soft">El navegador no informa satélites; la calidad de señal se indica con la precisión.</p>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const say=(id,t)=>$(id).textContent=t;
+let pos=[-32.8895,-68.8458],live=false,acc=null,dest=null,route=null,idx=0,navOn=false,seq=0,lastCalc=0,lastWx=0;
+const map=L.map("map").setView(pos,14);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'}).addTo(map);
+const me=L.circleMarker(pos,{radius:9,color:"#fff",weight:3,fillColor:"#005fcc",fillOpacity:1}).addTo(map);
+const pin=L.circleMarker(pos,{radius:10,color:"#fff",weight:3,fillColor:"#d9381e",fillOpacity:1});
+const line=L.polyline([],{color:"#005fcc",weight:6}).addTo(map);
+async function json(url){const r=await fetch(url);if(!r.ok)throw new Error(r.status);return r.json()}
+const km=m=>m<1000?Math.round(m)+" m":(m/1000).toFixed(1)+" km";
+const turns={"left":"Gira a la izquierda","right":"Gira a la derecha","slight left":"Gira levemente a la izquierda","slight right":"Gira levemente a la derecha","sharp left":"Giro cerrado a la izquierda","sharp right":"Giro cerrado a la derecha","straight":"Sigue recto","uturn":"Da la vuelta"};
+function text(s){
+  const m=s.maneuver,on=s.name?" por "+s.name:"";
+  if(m.type==="arrive")return "Llegada al destino";
+  if(m.type==="depart")return "Comienza"+on;
+  if(m.type==="roundabout"||m.type==="rotary")return "En la rotonda, toma la salida "+(m.exit||"indicada")+on;
+  return (turns[m.modifier]||"Continúa")+on;
+}
+async function calc(fit){
+  if(!dest)return;
+  const n=++seq;lastCalc=Date.now();say("next","Calculando ruta…");
+  try{
+    const d=await json(`https://router.project-osrm.org/route/v1/driving/${pos[1]},${pos[0]};${dest[1]},${dest[0]}?overview=full&geometries=geojson&steps=true`);
+    if(n!==seq)return;
+    if(d.code!=="Ok")throw new Error(d.code);
+    route=d.routes[0];idx=0;
+    line.setLatLngs(route.geometry.coordinates.map(c=>[c[1],c[0]]));
+    if(fit)map.fitBounds(line.getBounds(),{padding:[30,30]});
+    say("summary",`${km(route.distance)}, ${Math.max(1,Math.round(route.duration/60))} min en auto${live?"":" (desde el punto de ejemplo)"}`);
+    $("steps").replaceChildren(...route.legs[0].steps.map(s=>{const li=document.createElement("li");li.textContent=text(s)+(s.distance?" ("+km(s.distance)+")":"");return li}));
+    say("next",navOn?"Sigue la ruta":"Ruta lista");$("nav").disabled=false;
+  }catch(e){
+    if(n!==seq)return;
+    route=null;line.setLatLngs([]);say("summary","");$("steps").replaceChildren();$("nav").disabled=!navOn;
+    say("next","No se pudo calcular la ruta. Revisa la conexión o elige otro destino.");
+  }
+}
+function choose(p){dest=p;route=null;line.setLatLngs([]);pin.setLatLng(p).addTo(map);$("results").replaceChildren();calc(true)}
+map.on("click",e=>{if(!navOn)choose([e.latlng.lat,e.latlng.lng])});
+$("search").onsubmit=async e=>{
+  e.preventDefault();say("results","Buscando…");
+  try{
+    const list=await json("https://nominatim.openstreetmap.org/search?format=json&limit=4&accept-language=es&q="+encodeURIComponent($("q").value));
+    $("results").replaceChildren(...list.map(r=>{const b=document.createElement("button");b.type="button";b.textContent=r.display_name;b.onclick=()=>choose([+r.lat,+r.lon]);return b}));
+    if(!list.length)say("results","Sin resultados. Agrega la ciudad o la provincia.");
+  }catch(err){say("results","La búsqueda falló. Intenta de nuevo en unos segundos.")}
+};
+async function weather(){
+  lastWx=Date.now();
+  try{
+    const c=(await json(`https://api.open-meteo.com/v1/forecast?latitude=${pos[0]}&longitude=${pos[1]}&current=temperature_2m,weather_code,wind_speed_10m`)).current;
+    const k=c.weather_code,sky=k<2?"Despejado":k<4?"Nublado":k<50?"Niebla":"Lluvia, nieve o tormenta";
+    say("weather",`Clima${live?"":" en Mendoza (ejemplo)"}: ${k<4&&c.wind_speed_10m<35?"Bueno, ":""}${sky}, ${Math.round(c.temperature_2m)} °C, viento ${Math.round(c.wind_speed_10m)} km/h (Open-Meteo)`);
+  }catch(e){say("weather","Clima no disponible")}
+}
+function offRoute(){
+  const k=111320,x=Math.cos(pos[0]*Math.PI/180)*k;
+  const p=L.point(0,0),pts=route.geometry.coordinates.map(c=>L.point((c[0]-pos[1])*x,(c[1]-pos[0])*k));
+  return Math.min(...pts.slice(1).map((b,i)=>L.LineUtil.pointToSegmentDistance(p,pts[i],b)));
+}
+function guide(){
+  if(!route)return;
+  if(acc<50&&offRoute()>60&&Date.now()-lastCalc>15000)return calc(false);
+  const steps=route.legs[0].steps;
+  let s=steps[idx+1];if(!s)return;
+  const dist=t=>map.distance(pos,[t.maneuver.location[1],t.maneuver.location[0]]);
+  let d=dist(s);
+  if(d<Math.min(50,Math.max(25,acc))){
+    idx++;s=steps[idx+1];
+    if(!s){stop();say("next","Llegaste a tu destino");return}
+    d=dist(s);
+  }
+  say("next",`En ${km(d)}: ${text(s)}`);
+}
+function stop(){navOn=false;say("nav","Iniciar navegación")}
+$("nav").onclick=()=>{
+  if(navOn){stop();say("next","Navegación detenida");return}
+  if(!live){say("next","Activa el GPS para navegar.");return}
+  navOn=true;say("nav","Detener navegación");map.setView(pos,17);calc(false);
+};
+if(navigator.geolocation){
+  navigator.geolocation.watchPosition(g=>{
+    const c=g.coords,first=!live;
+    pos=[c.latitude,c.longitude];acc=c.accuracy;live=true;me.setLatLng(pos);
+    const dir=c.heading!=null&&c.speed>0.5?", rumbo "+Math.round(c.heading)+"°":"";
+    const move=c.speed==null?"":c.speed>0.5?`, ${Math.round(c.speed*3.6)} km/h`:", quieto";
+    say("gps",`GPS activo, precisión ± ${Math.round(acc)} m${move}${dir}`);
+    if(first){map.setView(pos,15);weather();if(dest)calc(true)}
+    else if(Date.now()-lastWx>600000)weather();
+    if(navOn){map.panTo(pos);guide()}
+  },e=>{
+    say("gps",e.code===1?"Permiso de ubicación denegado. Se usa Mendoza como ejemplo si no hubo señal previa.":"Señal GPS débil o perdida. Se muestra la última posición.");
+  },{enableHighAccuracy:true,timeout:20000});
+}else say("gps","Este navegador no ofrece GPS. Se usa Mendoza como ejemplo.");
+weather();
+</script>
+</body>
+</html>
