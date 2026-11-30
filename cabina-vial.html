@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="es-AR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cabina Vial: Doble Match</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:#04090d;color:#f2fbff;font:16px/1.4 system-ui,sans-serif}
+header,#alerts{padding:8px 10px;border-bottom:1px solid #1d3a48}#alerts{font-weight:700;border-left:10px solid #667}
+main{flex:1;min-height:0;position:relative}
+section{position:absolute;inset:0;overflow:auto;padding:10px}
+#mapa{display:flex;flex-direction:column;padding:0}#map{flex:1;min-height:160px}
+.bar{display:flex;gap:6px;overflow-x:auto;padding:6px;flex:none}
+button,select,input,.file{font:inherit;min-height:44px;border-radius:10px;border:1px solid #28546a;background:#0d1d27;color:#f2fbff;padding:8px 12px;flex:none}
+button{font-weight:700}button[aria-pressed=true]{background:#2de2e6;color:#00181a}button:disabled{opacity:.5}
+.card{border:1px solid #1d3a48;border-radius:12px;background:#0a151d;padding:12px;margin-bottom:10px;overflow-wrap:anywhere}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{padding:6px 3px;border-bottom:1px solid #1d3a48;text-align:left}th{color:#ffbf47}
+nav{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:6px}
+[hidden]{display:none!important}.soft{color:#a9c3cf;font-size:13px}
+</style>
+</head>
+<body>
+<header><div id="gps">GPS: buscando…</div><div class="soft" id="status">Sin consultas todavía</div></header>
+<div id="alerts" role="status">Sin datos para evaluar</div>
+<main>
+<section id="mapa">
+<div class="bar">
+<input id="q" placeholder="Buscar dirección o ciudad" aria-label="Buscar"><button id="find">Buscar</button>
+</div>
+<div class="bar" id="results" hidden></div>
+<div id="map"></div>
+<div class="bar">
+<button id="follow" aria-pressed="true">Seguirme</button><button id="save">Guardar mi ubicación</button>
+<select id="radius" aria-label="Radio"><option value="1000">1 km</option><option value="3000" selected>3 km</option><option value="5000">5 km</option><option value="10000">10 km</option><option value="20000">20 km</option></select>
+<button id="scan">Escanear zona</button>
+</div>
+<div class="bar" id="filters"></div>
+</section>
+<section id="match" hidden>
+<div class="row"><button id="swap">Intercambiar A y B</button><button id="useGps">A = mi GPS</button><button id="reload">Actualizar clima</button><button id="copy">Copiar resumen</button></div>
+<div class="card" id="compare" style="margin-top:10px">Elegí un destino (B) tocando el mapa o buscándolo.</div>
+<div class="card" id="hours" hidden></div>
+</section>
+<section id="saved" hidden>
+<select id="cat" aria-label="Categoría para nuevos puntos"><option>Casa</option><option>Trabajo</option><option>Ruta</option><option>Parada</option><option>Mirador</option><option>Taller</option><option selected>Destino</option></select>
+<div class="row"><button id="export">Exportar JSON</button><label class="file">Importar <input type="file" id="import" accept=".json" hidden></label></div>
+<div id="list" style="margin-top:10px"></div>
+</section>
+</main>
+<nav id="nav"><button data-t="mapa" aria-pressed="true">Mapa</button><button data-t="match">Doble Match</button><button data-t="saved">Guardados</button></nav>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+"use strict";
+/* Configuración */
+const MIRRORS=["https://overpass-api.de/api/interpreter","https://overpass.kumi.systems/api/interpreter","https://overpass.private.coffee/api/interpreter"];
+const TYPES={radar:["Radares","#ff4d5e"],toll:["Peajes","#ffbf47"],bus:["Paradas","#35e08a"],cam:["Cámaras","#c58cff"],check:["Controles","#ff8a00"],police:["Comisarías","#4b8dff"],fuel:["Nafta","#fff15c"],repair:["Talleres","#c9a27e"],health:["Hospitales","#ff7ac8"]};
+/* Estado */
+const $=id=>document.getElementById(id);
+const S={gps:null,acc:0,A:null,B:null,manual:false,follow:true,items:[],off:new Set(),wx:{},cool:0,seq:0,wxAt:0,saved:[]};
+const cache=new Map();
+const esc=s=>String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const read=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}};
+const write=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));return true}catch(e){return false}};
+S.saved=read("cv_saved",[]);
+/* Geometría: Haversine y rumbo */
+const rad=d=>d*Math.PI/180;
+function dist(a,b){const h=Math.sin(rad(b[0]-a[0])/2)**2+Math.cos(rad(a[0]))*Math.cos(rad(b[0]))*Math.sin(rad(b[1]-a[1])/2)**2;return 12742000*Math.asin(Math.min(1,Math.sqrt(h)))}
+function bearing(a,b){const l=rad(b[1]-a[1]),p=rad(a[0]),q=rad(b[0]);return (Math.atan2(Math.sin(l)*Math.cos(q),Math.cos(p)*Math.sin(q)-Math.sin(p)*Math.cos(q)*Math.cos(l))*180/Math.PI+360)%360}
+const card=d=>["N","NE","E","SE","S","SO","O","NO"][Math.round(d/45)%8];
+const km=m=>m<1000?Math.round(m)+" m":(m/1000).toFixed(1)+" km";
+async function json(url,opt={},ms=30000){const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);try{const r=await fetch(url,{...opt,signal:c.signal});if(!r.ok)throw new Error("HTTP "+r.status);return await r.json()}finally{clearTimeout(t)}}
+/* Mapa */
+const map=L.map("map",{preferCanvas:true}).setView([-32.8895,-68.8458],13);
+const esri=n=>L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/${n}/MapServer/tile/{z}/{y}/{x}`,{maxZoom:19,attribution:"Tiles &copy; Esri"});
+const sat=esri("World_Imagery").addTo(map);
+L.control.layers({"Satélite":sat,"Híbrido":L.layerGroup([esri("World_Imagery"),esri("Reference/World_Transportation"),esri("Reference/World_Boundaries_and_Places")]),"Calles":L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"&copy; OpenStreetMap"}),"Relieve":L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",{maxZoom:17,attribution:"&copy; OpenStreetMap, SRTM, OpenTopoMap (CC-BY-SA)"})}).addTo(map);
+const points=L.layerGroup().addTo(map),marks=L.layerGroup().addTo(map);
+function drawMatch(){
+  marks.clearLayers();
+  const dot=(p,c,t)=>L.circleMarker(p,{radius:10,color:"#fff",weight:3,fillColor:c,fillOpacity:1}).bindTooltip(t,{permanent:true}).addTo(marks);
+  if(S.gps){L.circle(S.gps,{radius:+$("radius").value,color:"#2de2e6",weight:1,fillOpacity:.04,interactive:false}).addTo(marks);if(S.manual)dot(S.gps,"#888","GPS")}
+  if(S.A)dot(S.A,"#2de2e6","A");if(S.B)dot(S.B,"#ffbf47","B");
+  if(S.A&&S.B)L.polyline([S.A,S.B],{color:"#2de2e6",dashArray:"8 8"}).addTo(marks);
+}
+function setPoint(which,p){S[which]=p;if(which==="A")S.manual=true;drawMatch();weather();renderSaved()}
+function popup(p,title){
+  const d=document.createElement("div");
+  d.innerHTML=title+(S.gps?`<br>A ${km(dist(S.gps,p))} de tu GPS, rumbo ${card(bearing(S.gps,p))}`:"")+"<br>";
+  [["A","Usar como A"],["B","Fijar destino B"]].forEach(([w,t])=>{const b=document.createElement("button");b.textContent=t;b.onclick=()=>{map.closePopup();setPoint(w,p)};d.append(b)});
+  return d;
+}
+map.on("click",e=>{const p=[e.latlng.lat,e.latlng.lng];L.popup().setLatLng(p).setContent(popup(p,p.map(n=>n.toFixed(5)).join(", "))).openOn(map)});
+map.on("dragstart",()=>{S.follow=false;$("follow").setAttribute("aria-pressed",false)});
+/* Infraestructura: Overpass */
+function kind(t){
+  if(t.highway==="speed_camera")return "radar";
+  if(t.barrier==="toll_booth"||t.highway==="toll_gantry")return "toll";
+  if(t.highway==="bus_stop"||t.amenity==="bus_station")return "bus";
+  if(t.man_made==="surveillance")return "cam";
+  if(t.police==="checkpoint")return "check";
+  return {police:"police",fuel:"fuel",hospital:"health"}[t.amenity]||(t.shop==="car_repair"?"repair":null);
+}
+async function scan(){
+  const c=S.A||[map.getCenter().lat,map.getCenter().lng],r=+$("radius").value,key=c[0].toFixed(3)+","+c[1].toFixed(3)+","+r,n=++S.seq;
+  const a=`(around:${r},${c[0]},${c[1]})`;
+  const q=`[out:json][timeout:25];(node${a}[highway~"^(speed_camera|toll_gantry)$"];node${a}[barrier=toll_booth];node${a}[man_made=surveillance][surveillance!=indoor];nwr${a}[police=checkpoint];nwr${a}[amenity~"^(police|fuel|hospital|bus_station)$"];nwr${a}[shop=car_repair];);out center 1500;node${a}[highway=bus_stop];out 600;`;
+  const hit=cache.get(key);
+  if(hit&&Date.now()-hit.t<600000)return show(hit.items,"caché");
+  S.cool=30;$("scan").disabled=true;
+  for(const url of MIRRORS){
+    $("status").textContent="Consultando "+new URL(url).host+"…";
+    try{
+      const d=await json(url,{method:"POST",body:new URLSearchParams({data:q})});
+      if(d.remark)throw new Error(d.remark);
+      if(n!==S.seq)return;
+      const items=d.elements.map(e=>({t:e.tags||{},p:e.type==="node"?[e.lat,e.lon]:e.center&&[e.center.lat,e.center.lon]})).filter(x=>x.p&&kind(x.t)).map(x=>({...x,k:kind(x.t)}));
+      cache.set(key,{t:Date.now(),items});return show(items,new URL(url).host);
+    }catch(e){console.warn(url,e)}
+  }
+  $("status").textContent="Overpass no respondió. Probá un radio menor en 30 s.";
+}
+function show(items,src){S.items=items;$("status").textContent=`${items.length} puntos de OSM (${src}), ${new Date().toLocaleTimeString()}. Resultados limitados en zonas densas.`;drawPoints();evaluate()}
+function drawPoints(){
+  points.clearLayers();
+  for(const x of S.items){
+    if(S.off.has(x.k))continue;
+    const t=x.t,link=[t["contact:webcam"],t["camera:url"],t.url,t.website].find(u=>/^https?:\/\//i.test(u||""));
+    let h=`<b>${TYPES[x.k][0]}: ${esc(t.name||"sin nombre")}</b>`;
+    if(t.maxspeed)h+="<br>Máxima: "+esc(t.maxspeed);if(t.route_ref)h+="<br>Líneas: "+esc(t.route_ref);
+    h+="<br><small>"+Object.entries(t).map(([k,v])=>esc(k+": "+v)).join("<br>")+"</small>";
+    if(link)h+=`<br><a href="${esc(link)}" target="_blank" rel="noopener">Abrir enlace publicado</a>`;
+    L.circleMarker(x.p,{radius:7,color:"#000",weight:1,fillColor:TYPES[x.k][1],fillOpacity:1,bubblingMouseEvents:false}).bindPopup(()=>popup(x.p,h),{maxHeight:220}).addTo(points);
+  }
+  $("filters").innerHTML=Object.entries(TYPES).map(([k,[name,col]])=>`<button data-k="${k}" aria-pressed="${!S.off.has(k)}" style="border-bottom:5px solid ${col}">${name} ${S.items.filter(x=>x.k===k).length}</button>`).join("");
+}
+/* Clima: Open-Meteo con caché */
+async function getWx(p){
+  const key="cv_wx_"+p[0].toFixed(2)+","+p[1].toFixed(2),old=read(key,null);
+  if(old&&Date.now()-old.t<600000)return old;
+  try{
+    const d=await json(`https://api.open-meteo.com/v1/forecast?latitude=${p[0]}&longitude=${p[1]}&current=temperature_2m,apparent_temperature,relative_humidity_2m,dew_point_2m,pressure_msl,wind_speed_10m,wind_gusts_10m,wind_direction_10m,cloud_cover,visibility,precipitation,uv_index&hourly=temperature_2m,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset&timezone=auto&forecast_days=2`);
+    const v={t:Date.now(),d};write(key,v);return v;
+  }catch(e){return old&&{...old,stale:true}}
+}
+let wxSeq=0;
+async function weather(){
+  const n=++wxSeq;S.wxAt=Date.now();S.wx={};
+  if(S.A||S.B)$("compare").textContent="Cargando clima…";$("hours").hidden=true;evaluate();
+  const [a,b]=await Promise.all([S.A,S.B].map(p=>p?getWx(p):null));
+  if(n!==wxSeq)return;
+  S.wx={A:a,B:b};renderWx();evaluate();
+}
+function renderWx(){
+  const {A,B}=S.wx;
+  if(!A&&!B){$("compare").textContent="Sin clima disponible. Elegí puntos o revisá la conexión.";return}
+  const rows=[["temperature_2m","Temperatura °C"],["apparent_temperature","Sensación °C"],["relative_humidity_2m","Humedad %"],["dew_point_2m","Rocío °C"],["pressure_msl","Presión hPa"],["wind_speed_10m","Viento km/h"],["wind_gusts_10m","Ráfagas km/h"],["wind_direction_10m","Dirección °"],["cloud_cover","Nubes %"],["visibility","Visibilidad m"],["precipitation","Lluvia mm"],["uv_index","Índice UV"]];
+  const val=(w,k)=>w?.d.current[k]??"—";
+  const day=(w,k)=>{const v=w?.d.daily[k][0];return v==null?"—":String(v).split("T").pop()};
+  let h="<table><tr><th>Dato</th><th>A</th><th>B</th><th>B−A</th></tr>"+rows.map(([k,l])=>{const x=val(A,k),y=val(B,k);return `<tr><td>${l}</td><td>${x}</td><td>${y}</td><td>${k!=="wind_direction_10m"&&typeof x==="number"&&typeof y==="number"?+(y-x).toFixed(1):""}</td></tr>`}).join("");
+  h+=[["temperature_2m_max","Máxima °C"],["temperature_2m_min","Mínima °C"],["sunrise","Amanece (hora local)"],["sunset","Atardece (hora local)"]].map(([k,l])=>`<tr><td>${l}</td><td>${day(A,k)}</td><td>${day(B,k)}</td><td></td></tr>`).join("")+"</table>";
+  if(S.A&&S.B){
+    const course=bearing(S.A,S.B),m=dist(S.A,S.B);
+    h+=`<p>Línea recta: ${km(m)}, rumbo ${Math.round(course)}° ${card(course)}. A 80 km/h: ${Math.round(m/1000/80*60)} min.</p>`;
+    if(B){const diff=Math.abs((B.d.current.wind_direction_10m-course+540)%360-180);h+=`<p>Viento en destino respecto del rumbo directo: ${diff<45?"de frente":diff>135?"de cola":"lateral"}.</p>`}
+  }
+  for(const [n,w] of [["A",A],["B",B]])if(w)h+=`<p class="soft">${n}: ${w.stale?"sin conexión, dato guardado":"consultado"} ${new Date(w.t).toLocaleString()}. Open-Meteo.</p>`;
+  $("compare").innerHTML=h;
+  const next=w=>{if(!w)return [];const H=w.d.hourly,i=Math.max(0,H.time.findIndex(t=>t>=w.d.current.time.slice(0,13)));return H.time.slice(i,i+24).map((t,j)=>({t:t.slice(11),v:`${H.temperature_2m[i+j]}° / ${H.precipitation_probability[i+j]??"—"}%`}))};
+  const a=next(A),b=next(B);
+  $("hours").innerHTML="<b>Próximas 24 h: temperatura / prob. lluvia</b><table><tr><th>A (hora local)</th><th>B (hora local)</th></tr>"+Array.from({length:Math.max(a.length,b.length)},(_,i)=>`<tr>${[a[i],b[i]].map(x=>`<td>${x?x.t+" · "+x.v:"—"}</td>`).join("")}</tr>`).join("")+"</table>";
+  $("hours").hidden=false;
+}
+/* Motor de alertas */
+function evaluate(){
+  const out=[];let level=0;const add=(l,t)=>{level=Math.max(level,l);out.push(t)};
+  for(const [n,w] of Object.entries(S.wx)){
+    if(!w)continue;const c=w.d.current,old=w.stale?" (dato viejo)":"";
+    if(c.visibility<2000)add(2,`${n}: baja visibilidad${old}`);
+    if(c.wind_gusts_10m>45)add(2,`${n}: ráfagas fuertes${old}`);
+    if(c.precipitation*3600/(c.interval||3600)>2)add(2,`${n}: calzada resbaladiza${old}`);
+    if(c.uv_index>8)add(1,`${n}: UV extremo${old}`);
+  }
+  if(S.gps)for(const k of ["radar","check"]){const d=Math.min(...S.items.filter(x=>x.k===k).map(x=>dist(S.gps,x.p)));if(d<500)add(1,`${k==="radar"?"Radar":"Control"} a ${km(d)}`)}
+  const has=S.wx.A||S.wx.B;
+  $("alerts").textContent=out.length?(level===2?"Rojo, peligro: ":"Amarillo, precaución: ")+out.join(". "):has?"Verde: sin alertas con los datos disponibles":"Sin datos para evaluar";
+  $("alerts").style.borderLeftColor=level===2?"#ff4d5e":level?"#ffbf47":has?"#35e08a":"#667";
+}
+/* Guardados */
+function persist(){if(!write("cv_saved",S.saved))alert("Este navegador no permite guardar. Exportá el JSON.");renderSaved()}
+function renderSaved(){
+  $("list").innerHTML=[...S.saved].sort((a,b)=>!!b.fav-!!a.fav).map(s=>{const d=S.gps&&dist(S.gps,s.p);return `<div class="card"><b>${s.fav?"★ ":""}${esc(s.name)}</b> (${esc(s.cat)})<div>${S.gps?`${km(d)} ${card(bearing(S.gps,s.p))}. En línea recta: ${Math.round(d/500)} min urbano, ${Math.round(d*60/80000)} min ruta`:"Sin GPS"}</div><div class="row">${[["b","Destino B"],["fav","Favorito"],["edit","Renombrar"],["del","Borrar"]].map(([a,t])=>`<button data-a="${a}" data-id="${esc(s.id)}">${t}</button>`).join("")}</div></div>`}).join("")||"Todavía no guardaste lugares.";
+}
+$("list").onclick=e=>{const {a,id}=e.target.dataset,s=S.saved.find(x=>String(x.id)===id);if(!s)return;
+  if(a==="b"){setPoint("B",s.p);tab("match");return}
+  if(a==="fav")s.fav=!s.fav;
+  if(a==="edit")s.name=prompt("Nombre",s.name)||s.name;
+  if(a==="del"){if(!confirm("¿Borrar "+s.name+"?"))return;S.saved=S.saved.filter(x=>x!==s)}
+  persist()};
+$("save").onclick=()=>{if(!S.gps)return alert("Todavía no hay señal GPS.");const p=[...S.gps],name=prompt(`Nombre (categoría: ${$("cat").value}, precisión ± ${Math.round(S.acc)} m)`,"Mi lugar");if(name){S.saved.push({id:Date.now(),name,cat:$("cat").value,p});persist()}};
+$("export").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(S.saved)],{type:"application/json"}));a.download="lugares.json";a.click()};
+$("import").onchange=async e=>{try{const d=JSON.parse(await e.target.files[0].text()).filter(s=>s&&typeof s.name==="string"&&Array.isArray(s.p)&&s.p.length===2&&s.p.every(Number.isFinite));const ids=new Set(S.saved.map(s=>s.id));S.saved.push(...d.filter(s=>!ids.has(s.id)));persist()}catch(err){alert("Archivo no válido.")}e.target.value=""};
+/* Interfaz */
+function tab(t){["mapa","match","saved"].forEach(i=>$(i).hidden=i!==t);[...$("nav").children].forEach(b=>b.setAttribute("aria-pressed",b.dataset.t===t));if(t==="mapa")map.invalidateSize()}
+$("nav").onclick=e=>{if(e.target.dataset.t)tab(e.target.dataset.t)};
+$("filters").onclick=e=>{const k=e.target.dataset.k;if(k){S.off.has(k)?S.off.delete(k):S.off.add(k);drawPoints()}};
+$("scan").onclick=scan;$("radius").onchange=drawMatch;$("reload").onclick=weather;
+$("follow").onclick=()=>{S.follow=!S.follow;$("follow").setAttribute("aria-pressed",S.follow);if(S.follow&&S.gps)map.setView(S.gps,16)};
+$("swap").onclick=()=>{if(!S.A||!S.B)return;[S.A,S.B]=[S.B,S.A];S.manual=true;drawMatch();weather()};
+$("useGps").onclick=()=>{if(!S.gps)return alert("Sin señal GPS.");S.manual=false;S.A=S.gps;drawMatch();weather()};
+$("copy").onclick=async()=>{const f=(n,p)=>p?`${n}: ${p[0].toFixed(5)}, ${p[1].toFixed(5)} ${S.wx[n]?S.wx[n].d.current.temperature_2m+" °C":""}`:"";try{await navigator.clipboard.writeText([f("A",S.A),f("B",S.B),$("alerts").textContent].join("\n"));$("status").textContent="Resumen copiado"}catch(e){alert("No se pudo copiar.")}};
+$("find").onclick=async()=>{const q=$("q").value.trim();if(!q)return;const box=$("results");box.hidden=false;box.textContent="Buscando…";
+  try{const l=await json("https://nominatim.openstreetmap.org/search?format=json&limit=4&q="+encodeURIComponent(q));box.replaceChildren(...l.map(r=>{const b=document.createElement("button");b.textContent=r.display_name.slice(0,60);b.onclick=()=>{box.hidden=true;S.follow=false;$("follow").setAttribute("aria-pressed",false);const p=[+r.lat,+r.lon];map.flyTo(p,14);setPoint("B",p)};return b}));if(!l.length)box.textContent="Sin resultados."}catch(e){box.textContent="Falló la búsqueda."}};
+/* Un solo temporizador: enfriamiento y refresco climático */
+setInterval(()=>{if(S.cool>0){S.cool--;$("scan").textContent=S.cool?`Esperá ${S.cool} s`:"Escanear zona";$("scan").disabled=S.cool>0}if((S.A||S.B)&&Date.now()-S.wxAt>600000)weather()},1000);
+/* GPS en tiempo real */
+if(navigator.geolocation)navigator.geolocation.watchPosition(g=>{
+  const c=g.coords,first=!S.gps;S.gps=[c.latitude,c.longitude];S.acc=c.accuracy;
+  const o=(v,f)=>v==null||Number.isNaN(v)?"—":f(v);
+  $("gps").textContent=`${c.latitude.toFixed(5)}, ${c.longitude.toFixed(5)} ±${Math.round(c.accuracy)} m | Alt ${o(c.altitude,v=>Math.round(v)+" m")} | Rumbo ${o(c.heading,v=>Math.round(v)+"° "+card(v))} | ${o(c.speed,v=>Math.round(v*3.6)+" km/h")}`;
+  const moved=!S.manual&&(!S.A||dist(S.A,S.gps)>1000||!S.wxAt);
+  if(!S.manual&&(first||moved)){S.A=S.gps;weather()}
+  if(S.follow)map.setView(S.gps,first?15:map.getZoom());
+  drawMatch();evaluate();if(first)renderSaved();
+},e=>{$("gps").textContent=(e.code===1?"GPS sin permiso. Tocá el mapa para elegir A.":"GPS sin señal.")+(S.gps?" Se conserva la última posición.":"")},{enableHighAccuracy:true,timeout:20000});
+else $("gps").textContent="Este navegador no ofrece GPS.";
+drawPoints();renderSaved();
+</script>
+</body>
+</html>
